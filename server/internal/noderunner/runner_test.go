@@ -74,17 +74,22 @@ func TestRunnerChild(t *testing.T) {
 }
 func startHost(t *testing.T, orphan time.Duration) (runnerproto.Metadata, <-chan error, context.CancelFunc) {
 	t.Helper()
+	t.Setenv("PERSONA_RUNNER_TEST_CHILD", "1")
+	return startHostCommand(t, orphan, []string{os.Args[0], "-test.run=^TestRunnerChild$"})
+}
+
+func startHostCommand(t *testing.T, orphan time.Duration, command []string) (runnerproto.Metadata, <-chan error, context.CancelFunc) {
+	t.Helper()
 	dir, err := os.MkdirTemp("", "nr-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	t.Setenv("PERSONA_RUNNER_TEST_CHILD", "1")
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, Options{dataDir: dir, conv: "test", command: []string{os.Args[0], "-test.run=^TestRunnerChild$"}, orphanTimeout: orphan})
+		done <- Run(ctx, Options{dataDir: dir, conv: "test", command: command, orphanTimeout: orphan})
 	}()
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
@@ -101,6 +106,49 @@ func startHost(t *testing.T, orphan time.Duration) (runnerproto.Metadata, <-chan
 			if e == nil {
 				return m, done, cancel
 			}
+		}
+	}
+}
+
+func TestChildExitDespiteInheritedOutputPipes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a Unix shell")
+	}
+	m, done, _ := startHostCommand(t, 0, []string{"/bin/sh", "-c", `
+		read trigger || exit 1
+		/bin/sleep 30 </dev/null &
+		printf '%s\n' "$!"
+		printf 'final stderr\n' >&2
+		exit 23
+	`})
+	c := dial(t, m, 0)
+	send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Data: []byte("start\n")})
+
+	var gotPID, gotStderr bool
+	for {
+		event := next(t, c)
+		switch event.Type {
+		case runnerproto.EventOutput:
+			switch event.Stream {
+			case "stdout":
+				pid, err := strconv.Atoi(string(event.Data))
+				if err != nil || pid < 2 {
+					t.Fatalf("expected descendant PID, got %q", event.Data)
+				}
+				id := osproc.Identify(pid)
+				t.Cleanup(func() { _ = id.KillIfStill(pid) })
+				gotPID = true
+			case "stderr":
+				gotStderr = string(event.Data) == "final stderr"
+			}
+		case runnerproto.EventExit:
+			if !gotPID || !gotStderr || event.ExitCode != 23 {
+				t.Fatalf("exit did not preserve final output and status: PID=%v, stderr=%v, exit=%d", gotPID, gotStderr, event.ExitCode)
+			}
+			waitExit(t, done)
+			return
+		default:
+			t.Fatalf("unexpected runner event: %+v", event)
 		}
 	}
 }

@@ -144,27 +144,22 @@ func Run(ctx context.Context, o Options) error {
 		return err
 	}
 	defer h.stdin.Close()
-	stdout, err := h.child.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	defer stdout.Close()
-	stderr, err := h.child.StderrPipe()
-	if err != nil {
-		return err
-	}
-	defer stderr.Close()
+	stdout, stdoutWriter := io.Pipe()
+	stderr, stderrWriter := io.Pipe()
+	h.child.Stdout, h.child.Stderr = stdoutWriter, stderrWriter
+	// Let Wait observe the child exit independently of the scanners. A descendant
+	// can inherit the output descriptors and hold them open after the child exits.
+	h.child.WaitDelay = time.Second
 	if err = h.child.Start(); err != nil {
 		return err
 	}
 	h.meta.ChildPID = h.child.Process.Pid
 	h.meta.ChildStartTime = osproc.Identify(h.child.Process.Pid).Start
-	// Keep Wait after both pipe readers finish: exec.Wait otherwise closes pipes
-	// before their last output has been consumed.
 	pipeErrors := make(chan error, 2)
 	var readers sync.WaitGroup
-	readPipe := func(stream string, r io.Reader) {
+	readPipe := func(stream string, r *io.PipeReader) {
 		defer readers.Done()
+		defer r.Close()
 		sc := bufio.NewScanner(r)
 		lineMax := 1 << 20
 		if stream == "stdout" {
@@ -191,7 +186,15 @@ func Run(ctx context.Context, o Options) error {
 	go readPipe("stderr", stderr)
 	exited := make(chan error, 1)
 	// The exit evidence is written before anything learns of the exit, and outlives this runner (recordEnded).
-	go func() { readers.Wait(); err := h.child.Wait(); j.finish(err); h.recordEnded(endedPath); exited <- err }()
+	go func() {
+		err := h.child.Wait()
+		_ = stdoutWriter.Close()
+		_ = stderrWriter.Close()
+		readers.Wait()
+		j.finish(err)
+		h.recordEnded(endedPath)
+		exited <- err
+	}()
 	defer func() {
 		// A retained cache can outlive its CLI by an hour. Never signal a reused pid.
 		if (osproc.ProcIdentity{Start: h.meta.ChildStartTime}).StillIs(h.child.Process.Pid) {
@@ -213,13 +216,13 @@ func Run(ctx context.Context, o Options) error {
 		defer os.Remove(metaPath)
 	}
 	if err != nil {
-		_ = osproc.StopGroup(h.child.Process.Pid, true)
+		_ = h.signalChild(true)
 		<-exited
 		return err
 	}
 	if o.ready != nil {
 		if err := o.ready(h.meta); err != nil {
-			_ = osproc.StopGroup(h.child.Process.Pid, true)
+			_ = h.signalChild(true)
 			<-exited
 			return err
 		}
@@ -310,11 +313,11 @@ func Run(ctx context.Context, o Options) error {
 				continue
 			}
 			_ = h.stdin.Close()
-			_ = osproc.StopGroup(h.child.Process.Pid, false)
+			_ = h.signalChild(false)
 			select {
 			case result = <-exited:
 			case <-time.After(5 * time.Second):
-				_ = osproc.StopGroup(h.child.Process.Pid, true)
+				_ = h.signalChild(true)
 				result = <-exited
 			}
 			running = false
@@ -458,14 +461,11 @@ func (h *host) serve(c net.Conn) {
 					err = errors.New("runner child is busy")
 				}
 			case runnerproto.RequestSignal:
-				if h.childComplete() {
-					break
-				}
 				switch r.Signal {
 				case "term":
-					err = osproc.StopGroup(h.child.Process.Pid, false)
+					err = h.signalChild(false)
 				case "kill":
-					err = osproc.StopGroup(h.child.Process.Pid, true)
+					err = h.signalChild(true)
 				default:
 					err = errors.New("unsupported runner signal")
 				}
@@ -607,4 +607,15 @@ func (h *host) childComplete() bool {
 	h.journal.mu.Lock()
 	defer h.journal.mu.Unlock()
 	return h.journal.ended
+}
+
+func (h *host) signalChild(force bool) error {
+	if h.childComplete() {
+		return nil
+	}
+	// Wait can reap the child while its last output is still being journaled.
+	if id := (osproc.ProcIdentity{Start: h.meta.ChildStartTime}); id.Start != "" && !id.StillIs(h.meta.ChildPID) {
+		return nil
+	}
+	return osproc.StopGroup(h.meta.ChildPID, force)
 }

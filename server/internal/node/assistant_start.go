@@ -330,6 +330,11 @@ func (n *Node) assistantCLICommand(shell, launcher, cwd string, itself bool, arg
 		envValue(env, "PERSONA_ASSISTANT") == "1" && envValue(env, "PERSONA_LARK_CLI_GATE") != "" {
 		prefix = "export PATH=" + scriptPath(bin) + `:"$PATH"; `
 	}
+	if filepath.Base(shell) == "bash" {
+		// Interactive Bash can give the launcher its own process group even without a terminal.
+		// Disable job control after profile initialization so a runner stop reaches both.
+		prefix += "set +m; "
+	}
 	argv := append([]string{shell, shellFlag(shell), prefix + `echo ` + assistantShellReady + `; ` + command + ` "$@"`, "persona"}, args...)
 	if _, managed := n.managedLauncher(launcher); !managed {
 		base := env
